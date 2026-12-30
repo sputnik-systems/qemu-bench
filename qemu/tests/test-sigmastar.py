@@ -8998,39 +8998,58 @@ def test_cmdq_ring_end(qemu, tmp):
 
 
 def test_i6c_cmdq_mask(qemu, tmp):
-    print('infinity6c CMDQ: the interrupt mask is reg 0x47')
+    print('infinity6c CMDQ: mask at 0x47 and three shared interrupts')
     path = i6_image(tmp, 'i6cq.bin')
     qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+    banks = (0x1120, 0x1123, 0x1124, 0x1125, 0x1126, 0x1127, 0x1128, 0x1129,
+             0x1360, 0x1361, 0x1362, 0x1363)
+
+    def lines():
+        # The SSC377 device tree assigns four engines each to SPI 49, 77, 82.
+        return tuple(intc_raw(qt, irq) for irq in (17, 45, 50))
+
     try:
-        e = riu(0x1126, 0)                  # engine 4
         buf = 0x300000
         target = riu(0x1033, 0x10)
         word = (target - RIU) // 4
-        qt.writel(DRAM + buf, 0x1234 << 16 | 0xFFFF)
         qt.writel(DRAM + buf + 4, 0x11 << 24 | word)   # write, INT_SEL0
         qt.writel(DRAM + buf + 8, 0)
         qt.writel(DRAM + buf + 12, 0)
-        qt.writew(e + 0x47 * 4, 0xFFFF)     # HalCmdqSetIsrMsk(all)
-        qt.writew(e + 0x04 * 4, (buf >> 4) & 0xFFFF)
-        qt.writew(e + 0x05 * 4, buf >> 20)
-        qt.writew(e + 0x06 * 4, ((buf + 0x1000) >> 4) - 1 & 0xFFFF)
-        qt.writew(e + 0x07 * 4, ((buf + 0x1000) >> 4) - 1 >> 16)
-        qt.writew(e + 0x01 * 4, 1)
-        qt.writew(e + 0x09 * 4, (buf + 16) >> 20)
-        qt.writew(e + 0x08 * 4, ((buf + 16) >> 4) & 0xFFFF)
-        check('CMDQ: the command ran', qt.readw(target), 0x1234)
-        check('CMDQ: its run-command interrupt in the raw status, reg 0x45',
-              qt.readw(e + 0x45 * 4) & 0x10, 0x10)
-        check('CMDQ: not in the final status, reg 0x44, while masked',
-              qt.readw(e + 0x44 * 4) & 0x10, 0)
-        check('CMDQ: masked in reg 0x47, no interrupt (MS_IRQ 17, SPI 49)',
-              intc_raw(qt, 17), 0)
-        qt.writew(e + 0x47 * 4, 0xFF0F)
-        check('CMDQ: unmasked there, it is raised', intc_raw(qt, 17), 1)
-        check('CMDQ: and in the final status',
-              qt.readw(e + 0x44 * 4) & 0x10, 0x10)
-        qt.writew(e + 0x48 * 4, 0x10)
-        check('CMDQ: and the clear drops it', intc_raw(qt, 17), 0)
+        for n, bank in enumerate(banks):
+            e = riu(bank, 0)
+            label = 'CMDQ%d: ' % n
+            qt.writel(DRAM + buf, (0x1234 + n) << 16 | 0xFFFF)
+            qt.writew(e + 0x47 * 4, 0xFFFF)     # HalCmdqSetIsrMsk(all)
+            qt.writew(e + 0x04 * 4, (buf >> 4) & 0xFFFF)
+            qt.writew(e + 0x05 * 4, buf >> 20)
+            qt.writew(e + 0x06 * 4, ((buf + 0x1000) >> 4) - 1 & 0xFFFF)
+            qt.writew(e + 0x07 * 4, ((buf + 0x1000) >> 4) - 1 >> 16)
+            qt.writew(e + 0x01 * 4, 1)
+            qt.writew(e + 0x09 * 4, (buf + 16) >> 20)
+            qt.writew(e + 0x08 * 4, ((buf + 16) >> 4) & 0xFFFF)
+            check(label + 'the command ran', qt.readw(target), 0x1234 + n)
+            check(label + 'run-command interrupt in raw status',
+                  qt.readw(e + 0x45 * 4) & 0x10, 0x10)
+            check(label + 'masked in final status',
+                  qt.readw(e + 0x44 * 4) & 0x10, 0)
+            check(label + 'masked, no interrupt', lines(), (0, 0, 0))
+            qt.writew(e + 0x47 * 4, 0xFF0F)
+            check(label + 'only its group is raised', lines(),
+                  ((1, 0, 0), (0, 1, 0), (0, 0, 1))[n // 4])
+            check(label + 'unmasked in final status',
+                  qt.readw(e + 0x44 * 4) & 0x10, 0x10)
+            qt.writew(e + 0x47 * 4, 0xFFFF)
+            check(label + 'masked again', lines(), (0, 0, 0))
+
+        # All twelve are pending. Each group holds until its last clear.
+        for bank in banks:
+            qt.writew(riu(bank, 0x47), 0xFF0F)
+        check('CMDQ: all groups raised', lines(), (1, 1, 1))
+        for n, bank in enumerate(banks):
+            qt.writew(riu(bank, 0x48), 0x10)
+            check('CMDQ%d: cleared' % n, qt.readw(riu(bank, 0x44)) & 0x10, 0)
+            check('CMDQ%d: remaining groups' % n, lines(),
+                  (int(n < 3), int(n < 7), int(n < 11)))
     finally:
         qt.close()
 

@@ -171,12 +171,14 @@ struct SstarCmdqState {
     SstarCmdqBank bank[CMDQ_ENGINES];
     qemu_irq irq;
     qemu_irq irq1;
+    qemu_irq irq2;
     SstarCmdqEngine eng[CMDQ_ENGINES];
     bool trace;
     bool infinity3;
     bool mask_hi;
     uint32_t idle_bits;
     uint32_t irq_split;
+    uint32_t irq_split2;
     uint32_t wait_events;
     bool end_inclusive;
     bool trig_mux;
@@ -202,17 +204,24 @@ static int sstar_cmdq_mask_reg(SstarCmdqState *s)
 
 static void sstar_cmdq_update_irq(SstarCmdqState *s)
 {
-    bool level[2] = { false, false };
+    bool level[3] = { false };
     int n;
 
     for (n = 0; n < CMDQ_ENGINES; n++) {
         SstarCmdqEngine *e = &s->eng[n];
+        int group = 0;
 
-        level[s->irq_split && n >= s->irq_split] |=
+        if (s->irq_split2 && n >= s->irq_split2) {
+            group = 2;
+        } else if (s->irq_split && n >= s->irq_split) {
+            group = 1;
+        }
+        level[group] |=
             !!(e->regs[R_STATUS_LO] & ~e->regs[sstar_cmdq_mask_reg(s)]);
     }
     qemu_set_irq(s->irq, level[0]);
     qemu_set_irq(s->irq1, level[1]);
+    qemu_set_irq(s->irq2, level[2]);
 }
 
 static uint32_t cmdq_time(void)
@@ -741,6 +750,7 @@ static void sstar_cmdq_init(Object *obj)
     }
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq1);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq2);
 }
 
 static void sstar_cmdq_realize(DeviceState *dev, Error **errp)
@@ -766,6 +776,7 @@ static const Property sstar_cmdq_props[] = {
     DEFINE_PROP_BOOL("mask-hi", SstarCmdqState, mask_hi, false),
     DEFINE_PROP_BOOL("end-inclusive", SstarCmdqState, end_inclusive, false),
     DEFINE_PROP_UINT32("irq-split", SstarCmdqState, irq_split, 0),
+    DEFINE_PROP_UINT32("irq-split2", SstarCmdqState, irq_split2, 0),
     DEFINE_PROP_UINT32("wait-events", SstarCmdqState, wait_events, 0),
     DEFINE_PROP_BOOL("trig-mux", SstarCmdqState, trig_mux, false),
     DEFINE_PROP_BOOL("mux-i6c", SstarCmdqState, mux_i6c, false),

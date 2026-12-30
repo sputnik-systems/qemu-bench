@@ -151,7 +151,9 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_VENC         53          /* Ifado; the VPU's on infinity2m */
 #define SS_SPI_ISP          57          /* Ifado */
 #define SS_SPI_VIF          89          /* Ifado: the DTS vif's first */
-#define SS_SPI_CMDQ         49          /* Ifado: cmdq0-3 */
+#define SS_SPI_CMDQ         49          /* cmdq0-3 */
+#define SS_SPI_I6C_CMDQ1    77          /* infinity6c: cmdq4-7 */
+#define SS_SPI_I6C_CMDQ2    82          /* infinity6c: cmdq8-11 */
 #define SS_SPI_SC_TOP       52          /* infinity6e: "VPE-MainSclIRQ" */
 #define SS_SPI_JPE          61          /* Ifado: the DTS "jpe-irq0" */
 #define SS_SPI_AUDIO        74          /* Ifado sstar,audio; I3 BACH */
@@ -2698,10 +2700,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_AUDIO));
 
-        /* the four CMDQ engines (sstar_mi.ko g_halRegCmdCtlBase) */
+        /* The SSC377 device tree assigns one SPI per four CMDQ engines. */
         dev = qdev_new("sstar-cmdq");
         if (i6c) {
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
+            qdev_prop_set_uint32(dev, "irq-split", 4);
+            qdev_prop_set_uint32(dev, "irq-split2", 8);
         }
         /* HalCmdqSetIsrMsk, Hal_cmdq_SetIsrMsk: the mask is reg 0x47 */
         qdev_prop_set_bit(dev, "mask-hi", true);
@@ -2724,6 +2728,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_CMDQ));
+        if (i6c) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                               ss_spi(gic, intc, SS_SPI_I6C_CMDQ1));
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2,
+                               ss_spi(gic, intc, SS_SPI_I6C_CMDQ2));
+        }
     }
 
     /*
