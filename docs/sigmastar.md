@@ -574,7 +574,15 @@ OpenIPC's on `ssc337`, each found by it failing without:
   on it held `venc0_P0_MAIN` above 20% of the CPU, and `procman` rebooted.
 - **JPEG's interrupt mask at reg `0x1C`.** This driver writes only that one and
   OpenIPC's `ssc337` only `0x22`, so either lets the interrupt out [inferred].
-- **The DIVP**, infinity6e's but for its interrupt registers.
+- **The DIVP**, with infinity6b0's interrupt registers. On `ssc337` the MI
+  driver starts a job at bank `0x123B` reg `0x7C`, waits for event `0x0800`
+  on CMDQ engine 2, then acknowledges the event at reg `0x29`. The model
+  resumes a waiting queue at the end of the job so the next one cannot
+  overwrite the output addresses while the first is running. The CPU still
+  sees the frame done flag at `0x0A` and SPI 95 until its handler clears
+  the flag at `0x09`. This separation is inferred from the two paths in
+  the driver. The effect of the CMDQ mask at `0x28` and a possible separate
+  status at `0x2A` are unknown and not modelled.
 - **Scaler ports 1 and 2 and the CMDQ's wait for the frame**, as on infinity6e.
   The encoder is on port 1, a ring of half a frame.
 

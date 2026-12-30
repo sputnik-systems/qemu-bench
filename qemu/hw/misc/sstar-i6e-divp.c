@@ -514,6 +514,10 @@ static void divp_done(void *opaque)
     divp_set_reg(s, R_START, s->regs[R_START] & ~START);
     s->regs[R_FLAG] |= FLAG_DONE;
     divp_update_irq(s);
+    if (s->i6b0) {
+        /* Resuming CMDQ2 may start the next job in this call. */
+        sstar_cmdq_release(SSTAR_I6B0_CMDQ_DIVP_DONE);
+    }
 }
 
 static uint64_t divp_read(void *opaque, hwaddr off, unsigned size)
@@ -549,7 +553,10 @@ static void divp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     divp_set_reg(s, r, (s->regs[r] & ~mask) | (v & mask));
     if (r == R_CLEAR(s) || r == R_CLEAR_CMDQ(s)) {
-        s->regs[R_FLAG] &= ~(v & mask);
+        /* On infinity6b0 the CMDQ clear leaves SPI 95 for the CPU. */
+        if (!s->i6b0 || r == R_CLEAR(s)) {
+            s->regs[R_FLAG] &= ~(v & mask);
+        }
         if (s->ifado) {
             s->regs[r + 1] &= ~(v & mask);
         }
