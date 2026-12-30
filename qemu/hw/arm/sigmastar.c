@@ -2846,11 +2846,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         } else if (c->die == SS_DIE_INFINITY6E ||
                    c->die == SS_DIE_INFINITY6B0) {
             /* the scaler's frame done, between two jobs of mi_vpe */
-            qdev_prop_set_uint32(dev, "wait-events", 0x0004);
+            uint32_t events = 0x0004;
+
             /* and from memory: the ISP's (sstar-isp), the scaler's */
             if (sensor2) {
-                qdev_prop_set_uint32(dev, "wait-events", 0x000D);
+                events = 0x000D;
             }
+            if (c->die == SS_DIE_INFINITY6B0) {
+                events |= SSTAR_I6B0_CMDQ_DIVP_DONE;
+            }
+            qdev_prop_set_uint32(dev, "wait-events", events);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {

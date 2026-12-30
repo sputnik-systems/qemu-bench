@@ -6372,6 +6372,94 @@ def test_i6e_two_sensors(qemu, tmp):
         qt.close()
 
 
+def test_ssc337_divp_cmdq(qemu, tmp):
+    print('SSC337: CMDQ2 waits for each DIVP picture before reusing the ports')
+    path = i6_image(tmp, 'i6b337.bin')
+    qt = QTest(qemu, 'ssc337,sensor=imx307,flash-file=' + path,
+               ['-m', '64M', '-nic', 'none'])
+    try:
+        divp, e = riu(0x123B, 0), riu(0x1124, 0)
+        start, clear = divp + 0x7C * 4, divp + 0x29 * 4
+        src, prev, first, second = 0x1000000, 0x1100000, 0x1211000, 0x1322000
+        picture = bytes([0x41]) * 512 + bytes([0x51]) * 256  # NV12 32x16
+        blank = bytes(len(picture))
+
+        def read(a):
+            r = qt.cmd('read 0x%x %d' % (DRAM + a, len(picture)))
+            return bytes.fromhex(r.split()[1][2:])
+
+        def planes(y, uv, a):
+            for reg, addr in ((y, a), (uv, a + 512)):
+                yield divp + reg * 4, (addr >> 4) & 0xFFFF
+                yield divp + (reg + 1) * 4, addr >> 20
+
+        def ack(when):
+            def status():
+                return qt.readw(divp + 0x0A * 4) & 1, intc_raw(qt, 63)
+
+            check('DIVP: CPU flag and SPI 95 ' + when, status(), (1, 1))
+            qt.writew(divp + 0x09 * 4, 1)
+            check('DIVP: CPU clear ' + when, status(), (0, 0))
+
+        # A completion with no waiter must not satisfy the first WAIT.
+        qt.write(DRAM + src, picture)
+        for reg, v in ((0x01, 3 << 4), (0x7D, 3 << 6), (0x27, 32), (0x37, 16),
+                       (0x74, 32), (0x1F, 32), (0x2F, 16), (0x3F, 32)):
+            qt.writew(divp + reg * 4, v)
+        for a, v in planes(0x78, 0x7A, src):
+            qt.writew(a, v)
+        for a, v in planes(0x10, 0x20, prev):
+            qt.writew(a, v)
+        qt.writew(divp + 0x08 * 4, 0xFE)
+        qt.writew(start, 0x8000)
+        qt.step(2000000)
+        check('DIVP: direct job before the queue', read(prev), picture)
+        ack('before the queue')
+
+        # MI's START, WAIT for event 0x0800 and clear, then a marker.
+        markers = (riu(0x1033, 0x10), riu(0x1033, 0x11))
+        buf, cmds = 0x300000, []
+        for dst, marker, value in ((first, markers[0], 0x1111),
+                                   (second, markers[1], 0x2222)):
+            for a, v in planes(0x10, 0x20, dst):
+                cmds.append((0x10, a, v, 0xFFFF))
+            cmds.extend(((0x10, start, 0x8000, 0x7FFF),
+                         (0x20, RIU, 0, 0xF7FF),
+                         (0x10, clear, 1, 0xFF00),
+                         (0x10, clear, 0, 0xFF00),
+                         (0x10, marker, value, 0xFFFF)))
+        for i, (kind, a, v, mask) in enumerate(cmds):
+            qt.writel(DRAM + buf + i * 8, v << 16 | mask)
+            qt.writel(DRAM + buf + i * 8 + 4, kind << 24 | (a - RIU) // 4)
+        wptr = buf + len(cmds) * 8
+        for reg, a in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(e + reg * 4, (a >> 4) & 0xFFFF)
+            qt.writew(e + (reg + 1) * 4, a >> 20)
+        qt.writew(e + 4, 1)
+        qt.writew(e + 0x09 * 4, wptr >> 20)
+        qt.writew(e + 0x08 * 4, (wptr >> 4) & 0xFFFF)
+
+        for ms in range(5):
+            if ms:
+                qt.step(1000000)
+            when = ' at %d ms' % ms
+            check('CMDQ2: markers' + when, [qt.readw(a) for a in markers],
+                  [0x1111 if ms >= 2 else 0, 0x2222 if ms >= 4 else 0])
+            check('DIVP: START' + when, qt.readw(start) & 0x8000,
+                  0x8000 if ms < 4 else 0)
+            check('DIVP: first Y and UV' + when, read(first),
+                  picture if ms >= 2 else blank)
+            check('DIVP: second Y and UV' + when, read(second),
+                  picture if ms >= 4 else blank)
+            if ms in (2, 4):
+                ack('after the CMDQ clear' + when)
+        check('CMDQ2: caught up with the write pointer',
+              qt.readw(e + 0x0A * 4) | qt.readw(e + 0x0B * 4) << 16,
+              wptr >> 4)
+    finally:
+        qt.close()
+
+
 def test_ssc335(qemu, tmp):
     print('SSC335: ID, pads, JPEG mask, DIVP, Wave5 sequence, scaler ports')
     path = i6_image(tmp, 'i6b335.bin')
@@ -9442,6 +9530,7 @@ def main():
     test_ifado_ipu_net(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
+    test_ssc337_divp_cmdq(args.qemu, tmp)
     test_i6_osd(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)

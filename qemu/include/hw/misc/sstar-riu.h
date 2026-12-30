@@ -99,6 +99,8 @@ size_t sstar_miu_page(uint64_t addr, size_t len, uint64_t *pa, bool *missed);
  */
 MemTxResult sstar_miu_rw(uint64_t addr, void *buf, size_t len, bool write);
 MemTxResult sstar_miu_rw_cpu(uint64_t addr, void *buf, size_t len, bool write);
+
+#define SSTAR_I6B0_CMDQ_DIVP_DONE 0x0800
 void sstar_cmdq_trigger(uint16_t events);
 void sstar_cmdq_release(uint16_t events);
 /* A line of the CMDQ's trigger bus ("trig-mux"), as the die numbers them */
