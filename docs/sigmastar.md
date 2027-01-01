@@ -810,7 +810,7 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
 | What | Where |
 |---|---|
 | Addresses / 16 of a job | IPU `0x10600`: word 0 the model, word 4 on the input, then the outputs (`Hal_Ipu_SetIO`) |
-| Commands | IPU `0x0C`, / 16. The graph lies between the model's address and this one |
+| Commands | IPU `0x0C`, / 16. With inline weights the graph lies between the model's address and this one. With external weights the model address points to constants after the commands. |
 | The graph | a FlatBuffer, identifier `SIM2`, laid out like a TensorFlow Lite model with its operator numbers |
 | Input | NV12 (tensor field 8 = 5), made RGB (field 11 = 1) by the unit; full-range BT.709, the inverse of the SDK's matrix |
 | Outputs | int16, no gaps |
@@ -819,8 +819,8 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
   int16 multiplier, a byte of shift before and a byte of shift after.
   `out = ((sum >> before) + bias) * multiplier >> after`, then the output
   type's range, from 0 up if the tensor's recorded range starts at 0.
-- **Weights** are packed as the unit loads them. Option 40 of the convolution
-  lists the parts (offset, bytes): groups of filters, and in a group the input
+- **Inline weights** are packed as the unit loads them. Option 40 of the
+  convolution lists the parts (offset, bytes): groups of filters, and in a group the input
   channels 16, 32 or 48 at a time, padded to 32 bytes. A 3x3 part has four
   filters, eight channels of each in turn; a 1x1 part a filter's channels
   together, but 48 wide ones 16 filters, 16 channels of each in turn. The
@@ -828,11 +828,25 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
   answer can fit its sizes. The file records each filter's smallest and largest
   weight, and the model takes the answer that agrees with them. All 62
   convolutions of the stock detector do (three filters of 2,815 are off by one).
-- **Operators**: 1x1 and 3x3 convolution, addition, concatenation, max pool,
-  nearest resize, reshape (the custom `Reshape_Alias`) and transpose, one
-  picture at a time. A network with anything else, in another input format, or
-  too large (128 M values and weights, 16 G multiply-adds) is refused as a whole: `-d unimp` says why, the job
-  ends and its outputs are left as they were.
+- **External weights** occur in the S1.1.6 SGSI files for both PVDN and
+  YOLOv8n in [OpenIPC sgsnpu-models v4](https://github.com/OpenIPC/sgsnpu-models/releases/tag/v4).
+  As on Ifado, the device matches the command and constant addresses to
+  the two offsets in the file header. SIM2 starts at `0x2000`. Its buffer
+  offsets refer to the whole file. In these graphs per-filter ranges are
+  absent. Options 12 and 10 give the filters and channels in a part,
+  default 16 each. Option 14 selects the order. The model checks the
+  size of every part against that order. Order 8 packs each kernel pixel
+  across 16 RGB filters with a fourth padding byte. Order 43 packs eight
+  filters by 32 channels, a pixel at a time, rounding channel tails up
+  to 16. Orders 44 and 0 use 4×8 and 16×16 blocks respectively.
+  The intermediate unsigned tensors have individual zero points.
+- **Operators** include 1×1 and 3×3 convolution, a 6×6 stride-two
+  RGB input convolution with external weights, leaky ReLU, addition,
+  concatenation, max pool, nearest resize, reshape (the custom
+  `Reshape_Alias`) and transpose, one picture at a time. Unsupported
+  operators or input formats and networks over budget (128 M values and
+  weights, 16 G multiply-adds) cause the whole job to be rejected.
+  `-d unimp` reports why. The outputs stay unchanged.
 - **Assumed**: that each shift rounds to nearest. A result can differ from the
   silicon's in the last bits.
 - **Time**: a job takes `done-us` (5 ms) of the guest's time or, if that is
@@ -841,7 +855,73 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
   is 1 s old the machine stops until its network is done.
 
 `qemu/tests/test-sigmastar.py` runs a small network of its own making through
-all of this.
+all of this. It computes its own reference outputs and verifies that a
+truncated constants section, unknown packing order or unsupported stride
+leaves the output buffers untouched. Run the synthetic IPU checks for
+infinity6c, infinity6e, Mercury6 and Ifado without model files or firmware
+from the repository root.
+
+```sh
+python3 qemu/tests/test-sigmastar.py --ipu-only --qemu qemu-src/build/qemu-system-arm
+```
+
+#### Replay through an infinity6c frame port
+
+The following optional device properties exercise a guest that captures
+SCL port 0 and prepares a 640×384 NV12 input for the IPU.
+
+```sh
+-global sstar-iford-scl.replay-nv12=/replay \
+-global sstar-ifado-ipu.sync-on-done=on \
+-global sstar-ifado-ipu.done-us=24000
+```
+
+`/replay` is a host path visible to QEMU. The scaler reads the regular file
+once, read-only, at realization. It takes 1–16 packed 640×480 NV12 frames
+of 460800 bytes each. A matching frame-mode transfer with both planes set
+uses the recorded pixels after the overlay step and writes them with the
+guest's Y and UV pitches. Other ports, hardware rings, sensor exposure and
+ISP statistics keep their original sources. This exercises the guest's
+buffer management and preprocessing without simulating an optical scene.
+
+The scaler repeats a frame until the IPU has read 368640 input bytes
+successfully. It then advances one frame and holds the last at EOF.
+For each such DMA, stderr records `sstar-replay: input=1 writes=3 sha256=…`.
+The one-based counter counts inputs even after EOF. The write count covers
+successful frame transfers since the previous input. The digest covers
+the actual IPU input, so it can also reveal a stale or transformed buffer.
+A machine reset rewinds playback and clears the counters.
+
+With `sync-on-done`, the device joins its network thread when the first
+completion timer expires. The guest sees 24 ms with the example above,
+while the host still runs the graph to completion. The optional
+`-global sstar-ifado-ipu.stall-job=7` sets the seventh job with a successful
+input DMA to 1700 ms in guest time. Subsequent jobs resume the normal
+duration. These delays are test inputs, unsuitable for hardware benchmarks.
+All three test features default to off. The synthetic checks in
+`--ipu-only` include replay, completion timing and machine reset.
+
+#### Run an SGSI detector on the host
+
+After building `qemu-system-arm` with QEMU 10.2.0, link the same network
+interpreter object into the test runner. This needs the GLib development
+package. Use a single full-range BT.709 NV12 frame with 16-byte pitch
+alignment. PVDN takes 640×352 and YOLOv8n takes 640×384.
+
+```sh
+cc -O2 -Wall -Wextra -I qemu/include qemu/tests/sstar-sim-run.c \
+  qemu-src/build/libsystem.a.p/hw_misc_sstar-sim-net.c.o \
+  $(pkg-config --cflags --libs glib-2.0) -lm -o qemu-src/build/sstar-sim-run
+qemu-src/build/sstar-sim-run pvdn.img person.nv12 /tmp/pvdn-out
+```
+
+The runner writes packed NHWC signed 16-bit little-endian tensors to
+`output0.bin`, `output1.bin`, etc. In `metadata.json`, `stride` is the byte
+distance between pixels. Dequantize with `(value - zero_point) * scale`.
+Both detectors output three pairs of box and class tensors. Decoding the
+boxes is the application's responsibility. The runner exercises graph
+loading and evaluation only. Driver compatibility, timing on silicon and
+agreement with device outputs require separate checks.
 
 ### Networks on the IPU (infinity6e)
 

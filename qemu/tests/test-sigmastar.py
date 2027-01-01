@@ -73,11 +73,13 @@ stream-on starts the frames, a scaler port writes one, the 32 x 32 AE grid
 follows the exposure, and the encoder's H.264 and H.265 with its picture
 type, its scaled-down second output and an output buffer that fills up.
 
-    python3 qemu/tests/test-sigmastar.py [--qemu PATH]
+    python3 qemu/tests/test-sigmastar.py [--qemu PATH] [--ipu-only]
 """
 import re
 import argparse
 import base64
+import hashlib
+import json
 import lzma
 import math
 import atexit
@@ -4659,7 +4661,7 @@ class SimNet:
     def conv(self, x, n, k, stride, kind, low, scale, group=0, marks=False,
              ranges=True, options=None):
         (_, h, w, ci), xs = self.tensors[x][0], self.tensors[x][2]
-        top = k // 2
+        top = (k - 1) // 2
         oh, ow = [(d + 2 * top - k) // stride + 1 for d in (h, w)]
         o = self.tensor([1, oh, ow, n], kind, scale, low)
         r = self.rnd
@@ -5072,6 +5074,58 @@ def ifado_detector(nv12, most):
     return n, [n.float(o) for o in found] + [d]
 
 
+class I6cFileNet(SimNet):
+    """S1.1.6 uses the same SGSI container as Ifado, with i6c tensors."""
+
+    CODES = {**SimNet.CODES, 'leaky': 98}
+    GRAPH = IfadoNet.GRAPH
+    file = IfadoNet.file
+
+    def __init__(self):
+        super().__init__()
+        self.buffers = [None]
+
+    def pack(self, w, k, ci, group=0):
+        if self.layout == 8:
+            # RGB0 values of a pixel, across all filters.
+            return [[b''.join(bytes(v & 255 for v in px) + b'\0'
+                              for column in zip(*w) for px in column)]]
+        if self.layout == 43:
+            # Two groups of filters. A partial channel block takes 16 bytes.
+            packed = b''
+            for f in range(0, len(w), 8):
+                for c in range(0, ci, 32):
+                    for column in zip(*w[f:f + 8]):
+                        for px in column:
+                            packed += self.pad(bytes(v & 255 for v
+                                                     in px[c:c + 32]), 16)
+            return [[packed]]
+        return super().pack(w, k, ci, group)
+
+    def layer(self, x, n, k, stride, layout, group=0):
+        self.layout = layout
+        return self.conv(x, n, k, stride, self.S16, -1, 0.001, group,
+                         ranges=False, options={10: ('i', 48 if layout == 43
+                                                    else 16),
+                                                14: ('i', layout)})
+
+    def detector(self, nv12):
+        x = self.input(12, 12, nv12, 16)
+        a = self.layer(x, 16, 6, 2, 8)
+        b = self.tensor(self.tensors[a][0], self.U8, 0.008)
+        self.tensors[b][4][4][3] = [('q', 37)]
+        self.op('leaky', [a], b, {0: ('f', 0.125)})
+        # Signed values relative to the zero point, for the reference sum.
+        self.val[b] = [self.clamp(b, math.floor(v / (64 if v < 0 else 8)
+                                                + 37.5)) - 37
+                       for v in self.val[a]]
+        c = self.add(b, b, 0.016)
+        d = self.layer(c, 32, 1, 1, 0, group=16)
+        e = self.layer(d, 40, 3, 1, 44, group=16)
+        f = self.layer(e, 12, 3, 1, 43)
+        return [c, f]
+
+
 def test_i6c_ipu_net(qemu, tmp):
     print('infinity6c IPU: a job runs the graph in front of its commands')
     rnd = random.Random(1)
@@ -5108,13 +5162,13 @@ def test_i6c_ipu_net(qemu, tmp):
     def slot(addr):
         return (addr - DRAM) >> 4
 
-    def fire(graph, length=None):
+    def fire(graph, length=None, consts=0):
         qt.write(model, graph)
         for o, k in zip(out, size):
             qt.write(o, b'\xa5' * (2 * k + 2))
         qt.writel(ipu + 0x70, 0xFFFFFFFE)
         qt.writel(ipu + 0x74, 1)
-        for i, v in ((0, model), (4, pic), (5, out[0]), (6, out[1])):
+        for i, v in ((0, model + consts), (4, pic), (5, out[0]), (6, out[1])):
             qt.writel(ipu + 0x10600 + 4 * i, slot(v))
         qt.writel(ipu + 0x0C, slot(model + (length or len(graph))))
         qt.writel(ipu + 0x10, 4)
@@ -5147,6 +5201,31 @@ def test_i6c_ipu_net(qemu, tmp):
                       got[i][:-2] == want[i], True)
             check('%s: nothing past the outputs' % run,
                   [g[-2:] for g in got], [b'\xa5\xa5'] * 2)
+
+        # An S1.1.6 file points at the weights after the commands.
+        m = I6cFileNet()
+        ids = m.detector(nv12)
+        image = m.file(ids)
+        fire(image, m.cmds, m.consts)
+        check('external constants: the job ends', ends(True), True)
+        for i, got in zip(ids, outputs()):
+            expected = struct.pack('<%dh' % len(m.val[i]), *m.val[i])
+            check('external constants: tensor %d and its bounds' % i,
+                  got[:len(expected) + 2] == expected + b'\xa5\xa5', True)
+
+        invalid = {'truncated constants':
+                   image[:16] + struct.pack('<I', 32) + image[20:]}
+        for name, option, value in (('unknown order', 14, 77),
+                                    ('unsupported stride', 1, 3)):
+            opts = m.ops[0][4]
+            old = opts[option]
+            opts[option] = ('i', value)
+            invalid[name] = m.file(ids)
+            opts[option] = old
+        for name, damaged in invalid.items():
+            fire(damaged, m.cmds, m.consts)
+            check('%s: the job ends' % name, ends(), True)
+            check('%s: outputs untouched' % name, outputs() == left, True)
 
         # what it cannot run ends too, and writes nothing
         root = struct.unpack_from('<I', net)[0]
@@ -9469,14 +9548,137 @@ def test_i6(qemu, tmp):
                 qt.close()
 
 
+def test_i6c_replay(qemu, tmp):
+    """Two SCL frames and a synthetic full-size IPU input, no detector."""
+    print('infinity6c: SCL replay advances on IPU input DMA')
+    machine = 'ssc377,flash-file=' + i6_image(tmp, 'replay.bin')
+    frames = os.path.join(tmp, 'scl.nv12')
+    prop = 'sstar-iford-scl.replay-nv12=' + frames
+    for size in (0, 460799, 17 * 460800):
+        with open(frames, 'wb') as f:
+            f.truncate(size)
+        p = subprocess.run([qemu, '-M', machine, '-display', 'none',
+                            '-nodefaults', '-global', prop, '-qmp', 'stdio'],
+                           input=b'{"execute":"qmp_capabilities"}\n'
+                                 b'{"execute":"quit"}\n',
+                           capture_output=True, timeout=10)
+        check('reject replay length %d' % size,
+              p.returncode != 0 and b'replay-nv12 requires' in p.stderr, True)
+
+    with open(frames, 'wb') as f:
+        for value in (0x23, 0x45):
+            f.write(bytes([value]) * (640 * 480))
+            f.write(bytes([value + 1]) * (640 * 240))
+
+    # A pointwise convolution of a constant field. Compute the reference
+    # on a 2x2 tile, then set the full spatial dimensions in the SIM2 file.
+    n = SimNet()
+    x = n.input(2, 2, bytes([128]) * 48, 16)
+    o = n.conv(x, 2, 1, 1, n.S16, -1, 0.001)
+    for t in (x, o):
+        n.tensors[t][4][0][1:3] = [('i', 384), ('i', 640)]
+    graph = n.file([o])
+    model, pic, out = DRAM + 0x1000000, DRAM + 0x1100000, DRAM + 0x1200000
+    ipu = 0x19000000
+    qmp = os.path.join(tmp, 'replay.qmp')
+    qt = QTest(qemu, machine, [
+        '-global', prop, '-global', 'sstar-ifado-ipu.sync-on-done=on',
+        '-global', 'sstar-ifado-ipu.done-us=24000',
+        '-global', 'sstar-ifado-ipu.stall-job=2',
+        '-qmp', 'unix:' + qmp + ',server=on,wait=off'])
+
+    def frame(port=0, start=0x11):
+        base = riu(0x1253 + port, 0)
+        qt.writew(base + 3 * 4, 480)
+        for r, addr, pitch in ((0, 0x600000, 656), (0x20, 0x700000, 672)):
+            for reg, val in ((2, 40), (4, pitch // 16), (5, 640),
+                             (6, (addr >> 4) & 0xFFFF), (7, addr >> 20)):
+                qt.writew(base + (r + reg) * 4, val)
+        qt.writew(base, start)
+        return [qt.readb(DRAM + a) for a in
+                (0x600000, 0x600000 + 479 * 656 + 639,
+                 0x700000, 0x700000 + 239 * 672 + 639)]
+
+    def fire(ms, addr=pic):
+        qt.write(model, graph)
+        qt.cmd('memset 0x%x 368640 0x80' % pic)
+        qt.writel(out, 0xA5A5A5A5)
+        qt.writel(ipu + 0x74, 1)
+        for i, v in ((0, model), (4, addr), (5, out)):
+            qt.writel(ipu + 0x10600 + 4 * i, (v - DRAM) >> 4)
+        qt.writel(ipu + 0x0C, (model + len(graph) - DRAM) >> 4)
+        qt.writel(ipu + 0x10, 4)
+        qt.writel(ipu + 0x24, 1)
+        qt.step(ms * 1000000 - 1)
+        check('no early completion', qt.readl(ipu + 0x6C) & 1, 0)
+        qt.step(1)
+        check('completion at %d ms' % ms, qt.readl(ipu + 0x6C) & 1, 1)
+        expected = struct.unpack('<I', struct.pack('<2h', *n.val[o][:2]))[0]
+        check('output after DMA', qt.readl(out),
+              expected if addr == pic else 0xA5A5A5A5)
+
+    try:
+        first = [0x23, 0x23, 0x24, 0x24]
+        second = [0x45, 0x45, 0x46, 0x46]
+        check('ring left untouched', frame(start=0x8011), [0] * 4)
+        check('other port still synthetic', frame(port=1) != first, True)
+        check('first frame, independent pitches', frame(), first)
+        fire(24, 0xFA000000)   # outside DRAM and the MIU MMU window
+        check('failed input DMA keeps frame', frame(), first)
+        fire(24)
+        check('next input selects second frame', frame(), second)
+        fire(1700)
+        check('last frame held', frame(), second)
+        fire(24)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(qmp)
+            with sock.makefile('rb') as f:
+                for cmd in ('qmp_capabilities', 'system_reset'):
+                    sock.sendall(json.dumps({'execute': cmd}).encode() + b'\n')
+                    while 'return' not in json.loads(f.readline()):
+                        pass
+        for _ in range(100):
+            if qt.readl(ipu + 0x6C) == 0:
+                break
+            time.sleep(0.01)
+        check('reset rewinds replay', frame(), first)
+        fire(24)
+        check('reset restarts the fault counter', frame(), second)
+        fire(1700)
+        with open(os.path.join(qt.dir, 'qemu.err')) as f:
+            markers = re.findall(r'sstar-replay: input=(\d+) writes=(\d+) '
+                                 r'sha256=([0-9a-f]{64})', f.read())
+        sha = hashlib.sha256(bytes([128]) * 368640).hexdigest()
+        check('one digest per successful input and exact SCL counts',
+              markers, [(str(i), str(w), sha) for i, w in
+                        [(1, 2), (2, 1), (3, 1), (1, 1), (2, 1)]])
+    finally:
+        qt.close()
+
+
+def test_ipu_networks(qemu, tmp):
+    test_i6c_ipu_net(qemu, tmp)
+    test_i6c_replay(qemu, tmp)
+    test_i6e_ipu_net(qemu, tmp)
+    test_m6_ipu_net(qemu, tmp)
+    test_ifado_ipu_net(qemu, tmp)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--ipu-only', action='store_true',
+                    help='run only the synthetic IPU network checks')
     ap.add_argument('--qemu', default=os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
         '../../qemu-src/build/qemu-system-arm'))
     args = ap.parse_args()
     tmp = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, tmp, True)
+    if args.ipu_only:
+        test_ipu_networks(args.qemu, tmp)
+        print('%d failure(s)' % failures)
+        sys.exit(1 if failures else 0)
     path = os.path.join(tmp, 'nor.bin')
     out = os.path.join(tmp, 'uart.out')
     pcap = os.path.join(tmp, 'net.pcap')
@@ -9543,10 +9745,7 @@ def main():
     test_ssc339g(args.qemu, tmp)
     test_ssc30kq(args.qemu, tmp)
     test_ssc378de(args.qemu, tmp)
-    test_i6c_ipu_net(args.qemu, tmp)
-    test_i6e_ipu_net(args.qemu, tmp)
-    test_m6_ipu_net(args.qemu, tmp)
-    test_ifado_ipu_net(args.qemu, tmp)
+    test_ipu_networks(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
     test_ssc337_divp_cmdq(args.qemu, tmp)

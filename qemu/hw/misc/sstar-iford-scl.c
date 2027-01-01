@@ -50,6 +50,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/misc/sstar-gop.h"
@@ -76,6 +77,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfordSclState, SSTAR_IFORD_SCL)
 #define RING_ENABLE         (1u << 15)
 #define CTRL_START          (1u << 4)
 #define CTRL_RING           (1u << 15)
+#define REPLAY_W            640
+#define REPLAY_H            480
+#define REPLAY_BYTES        (REPLAY_W * REPLAY_H * 3 / 2)
+#define REPLAY_MAX          16
+#define REPLAY_IPU_BYTES    (640 * 384 * 3 / 2)
 
 struct SstarIfordSclState {
     SysBusDevice parent_obj;
@@ -90,13 +96,31 @@ struct SstarIfordSclState {
     uint8_t *row;
     int map_w, map_pw;
     uint16_t *map_y, *map_c;
+    char *replay_path;
+    uint8_t *replay;
+    unsigned replay_frames;
+    uint64_t inputs, writes;
 };
 
 static SstarIfordSclState *scl_state;
 
-static void scl_write_mem(uint64_t miu, const uint8_t *p, size_t len)
+void sstar_iford_scl_replay_input(const uint8_t *in, size_t len)
 {
-    sstar_miu_rw(miu, (void *)p, len, true);
+    SstarIfordSclState *s = scl_state;
+    g_autofree char *digest = NULL;
+
+    if (!s || !s->replay || len != REPLAY_IPU_BYTES) {
+        return;
+    }
+    digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, in, len);
+    fprintf(stderr, "sstar-replay: input=%" PRIu64 " writes=%" PRIu64
+            " sha256=%s\n", ++s->inputs, s->writes, digest);
+    s->writes = 0;
+}
+
+static bool scl_write_mem(uint64_t miu, const uint8_t *p, size_t len)
+{
+    return sstar_miu_rw(miu, (void *)p, len, true) == MEMTX_OK;
 }
 
 static bool scl_is_ring(const uint16_t *pr)
@@ -183,6 +207,7 @@ static void scl_frame(SstarIfordSclState *s, int port)
     uint64_t ca = ((uint64_t)pr[PLANE_C + R_ADDR_HI] << 16 |
                    pr[PLANE_C + R_ADDR_LO]) << 4;
     g_autofree uint8_t *pic = NULL;
+    bool replay, dma_ok = true;
     const uint8_t *py, *puv;
     int pw, ph, y;
 
@@ -213,26 +238,44 @@ static void scl_frame(SstarIfordSclState *s, int port)
         pw = w;
         ph = h;
     }
+    /*
+     * A post-overlay fixture on the frame port only. Keep the two DMA
+     * planes and their independent guest strides. Ring readers and other
+     * ports still see the sensor. Hold the last frame after the sequence.
+     */
+    replay = s->replay && port == 0 && ya && ca && w == REPLAY_W &&
+             h == REPLAY_H && cpitch >= w && !scl_is_ring(pr);
+    if (replay) {
+        unsigned index = MIN(s->inputs, s->replay_frames - 1);
+
+        py = s->replay + index * REPLAY_BYTES;
+        puv = py + REPLAY_W * REPLAY_H;
+        pw = w;
+        ph = h;
+    }
     scl_map_columns(s, w, pw);
     for (y = 0; ya && y < h; y++) {
         const uint8_t *in = py + (int64_t)y * ph / h * pw;
 
         if (w == pw) {
-            scl_write_mem(ya + y * pitch, in, w);
+            dma_ok &= scl_write_mem(ya + y * pitch, in, w);
             continue;
         }
         scl_row_y(s, s->row, in, w);
-        scl_write_mem(ya + y * pitch, s->row, w);
+        dma_ok &= scl_write_mem(ya + y * pitch, s->row, w);
     }
     for (y = 0; ca && y < h / 2; y++) {
         const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
 
         if (w == pw) {
-            scl_write_mem(ca + y * cpitch, in, w);
+            dma_ok &= scl_write_mem(ca + y * cpitch, in, w);
             continue;
         }
         scl_row_c(s, s->row, in, w);
-        scl_write_mem(ca + y * cpitch, s->row, w);
+        dma_ok &= scl_write_mem(ca + y * cpitch, s->row, w);
+    }
+    if (replay && dma_ok) {
+        s->writes++;
     }
     if (s->trace) {
         qemu_log("sstar-iford-scl: port %d frame %u %dx%d from %dx%d\n", port,
@@ -339,15 +382,84 @@ static void scl_init(Object *obj)
     scl_state = s;
 }
 
+static void scl_realize(DeviceState *dev, Error **errp)
+{
+    SstarIfordSclState *s = SSTAR_IFORD_SCL(dev);
+    struct stat st;
+    int fd;
+    size_t off = 0;
+    uint8_t extra;
+
+    if (!s->replay_path) {
+        return;
+    }
+    fd = qemu_open_old(s->replay_path, O_RDONLY | O_NONBLOCK | O_BINARY);
+    if (fd < 0) {
+        error_setg_errno(errp, errno, "sstar-iford-scl: replay-nv12");
+        return;
+    }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > REPLAY_MAX * REPLAY_BYTES || st.st_size % REPLAY_BYTES) {
+        error_setg(errp, "replay-nv12 requires a regular file of 1 to 16 "
+                   "complete 640x480 NV12 frames");
+        close(fd);
+        return;
+    }
+    s->replay = g_malloc(st.st_size);
+    while (off < st.st_size) {
+        ssize_t n = read(fd, s->replay + off, st.st_size - off);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        off += n;
+    }
+    if (off != st.st_size || read(fd, &extra, 1) != 0) {
+        error_setg(errp, "replay-nv12 read failed or file changed size");
+        g_clear_pointer(&s->replay, g_free);
+    } else {
+        s->replay_frames = off / REPLAY_BYTES;
+    }
+    close(fd);
+}
+
+static void scl_reset(DeviceState *dev)
+{
+    SstarIfordSclState *s = SSTAR_IFORD_SCL(dev);
+
+    s->inputs = s->writes = 0;
+}
+
+static void scl_finalize(Object *obj)
+{
+    SstarIfordSclState *s = SSTAR_IFORD_SCL(obj);
+
+    if (scl_state == s) {
+        scl_state = NULL;
+    }
+    g_free(s->replay);
+    g_free(s->row);
+    g_free(s->map_y);
+    g_free(s->map_c);
+}
+
 static const Property scl_props[] = {
     DEFINE_PROP_LINK("isp", SstarIfordSclState, isp, TYPE_OBJECT, Object *),
     DEFINE_PROP_BOOL("trace", SstarIfordSclState, trace, false),
     DEFINE_PROP_BOOL("ring", SstarIfordSclState, ring, false),
+    DEFINE_PROP_STRING("replay-nv12", SstarIfordSclState, replay_path),
 };
 
 static void scl_class_init(ObjectClass *oc, const void *data)
 {
-    device_class_set_props(DEVICE_CLASS(oc), scl_props);
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = scl_realize;
+    device_class_set_legacy_reset(dc, scl_reset);
+    device_class_set_props(dc, scl_props);
 }
 
 static const TypeInfo scl_info = {
@@ -355,6 +467,7 @@ static const TypeInfo scl_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SstarIfordSclState),
     .instance_init = scl_init,
+    .instance_finalize = scl_finalize,
     .class_init = scl_class_init,
 };
 

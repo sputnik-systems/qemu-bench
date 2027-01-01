@@ -15,10 +15,10 @@
  * gaps.  A job whose graph it cannot run ends with the outputs left as they
  * were.
  *
- * On infinity6c the graph is at word 0 and ends before the commands.  On
- * Ifado word 0 is the constants, in the middle of the file as the library
- * loaded it, so the file is looked for below them: its header has the
- * offsets of both the constants and the commands.
+ * On infinity6c with inline weights the graph is at word 0 and ends
+ * before the commands. With external weights on infinity6c and Ifado,
+ * word 0 points at the constants in the middle of the loaded file. Its
+ * header gives the offsets of both the constants and the commands.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -36,6 +36,7 @@
 #include "qemu/units.h"
 #include "exec/cpu-common.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-i6e-scl.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-sim-net.h"
 #include "hw/qdev-properties.h"
@@ -78,7 +79,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIpuState, SSTAR_IFADO_IPU)
 #define DEADLINE_MS         1000
 #define MODELS              4           /* an application's networks */
 
-/* The header of Ifado's file: words */
+/* The header of a file with external constants, in words */
 #define SGSI_WORDS          20
 #define SGSI_CONST          3           /* offset, bytes */
 #define SGSI_CONST_BYTES    4
@@ -121,6 +122,9 @@ struct SstarIfadoIpuState {
     int64_t fired;
     bool ended;                 /* the job's time is over, its work is not */
     uint32_t done_us;
+    uint32_t job_us, stall_job;
+    uint64_t jobs;
+    bool sync_on_done;
     bool trace;
     bool flat;
 };
@@ -160,7 +164,7 @@ static bool ipu_dma(hwaddr addr, void *buf, size_t len, bool write)
     return true;
 }
 
-/* Ifado: the file with these constants and commands, and its length */
+/* The file with these constants and commands, and its length */
 static hwaddr ipu_find_file(hwaddr consts, hwaddr entry, size_t *len)
 {
     g_autofree uint8_t *buf = g_malloc(SGSI_STEP);
@@ -254,8 +258,11 @@ static bool ipu_load_model(SstarIfadoIpuState *s)
     g_autofree uint8_t *graph = NULL;
     size_t len = 0;
 
-    base = s->flat ? ipu_find_graph(base, entry, &len) :
-                     ipu_find_file(base, entry, &len);
+    if (s->flat && base < entry) {
+        base = ipu_find_graph(base, entry, &len);
+    } else {
+        base = ipu_find_file(base, entry, &len);
+    }
     if (!base) {
         qemu_log_mask(LOG_UNIMP, "sstar-ifado-ipu: a job without a graph\n");
         return false;
@@ -338,6 +345,12 @@ static void ipu_work_start(SstarIfadoIpuState *s)
         ipu_work_free(w);
         return;
     }
+    if (s->flat) {
+        sstar_iford_scl_replay_input(w->in, len);
+        if (s->stall_job && ++s->jobs == s->stall_job) {
+            s->job_us = 1700000;
+        }
+    }
     for (i = 0; i < sstar_sim_net_outputs(net); i++) {
         w->out[i] = ipu_slot(s, SLOT_IO + 1 + i);
     }
@@ -368,7 +381,7 @@ static void ipu_end(SstarIfadoIpuState *s)
         ipu_write_outputs(s);
         g_clear_pointer(&s->work, ipu_work_free);
     }
-    *ipu_reg(s, R_CYCLES) = s->done_us * 600;
+    *ipu_reg(s, R_CYCLES) = s->job_us * 600;
     *ipu_reg(s, R_CYCLES + 4) = 0;
     *ipu_reg(s, R_STATUS) |= INT_DONE;
     ipu_update(s);
@@ -378,7 +391,8 @@ static void ipu_done(void *opaque)
 {
     SstarIfadoIpuState *s = opaque;
 
-    if (s->work && !s->ended && !qatomic_load_acquire(&s->work->done)) {
+    if (!s->sync_on_done && s->work && !s->ended &&
+        !qatomic_load_acquire(&s->work->done)) {
         /* the network's thread ends the job, or the deadline does */
         s->ended = true;
         timer_mod(s->done, s->fired + DEADLINE_MS * SCALE_MS);
@@ -430,11 +444,12 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             qemu_log_mask(LOG_GUEST_ERROR,
                           "sstar-ifado-ipu: fired while it runs a job\n");
         } else if (val & 1) {
+            s->job_us = s->done_us;
             ipu_work_start(s);
             s->fired = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             s->ended = false;
             timer_mod(s->done, s->fired +
-                               (int64_t)s->done_us * SCALE_US);
+                               (int64_t)s->job_us * SCALE_US);
             if (s->trace) {
                 qemu_log("sstar-ifado-ipu: job at 0x%08x, %u bytes\n",
                          *ipu_reg(s, R_ENTRY),
@@ -472,6 +487,7 @@ static void ipu_reset(DeviceState *dev)
     SstarIfadoIpuState *s = SSTAR_IFADO_IPU(dev);
 
     ipu_stop(s);
+    s->jobs = 0;
     memset(s->mem, 0, SPACE_BYTES);
     *ipu_reg(s, R_MASK) = UINT32_MAX;
     *ipu_reg(s, R_DEC_STATUS) = 1;
@@ -508,6 +524,8 @@ static const Property ipu_props[] = {
     DEFINE_PROP_LINK("riu", SstarIfadoIpuState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
     DEFINE_PROP_UINT32("done-us", SstarIfadoIpuState, done_us, 5000),
+    DEFINE_PROP_BOOL("sync-on-done", SstarIfadoIpuState, sync_on_done, false),
+    DEFINE_PROP_UINT32("stall-job", SstarIfadoIpuState, stall_job, 0),
     DEFINE_PROP_BOOL("trace", SstarIfadoIpuState, trace, false),
     DEFINE_PROP_BOOL("flat", SstarIfadoIpuState, flat, false),
 };

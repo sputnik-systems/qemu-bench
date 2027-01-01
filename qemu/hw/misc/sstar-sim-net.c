@@ -31,6 +31,12 @@
  * The file records the smallest and largest weight of each filter, and weights
  * that do not agree with it are not used.
  *
+ * Newer infinity6c files (S1.1.6) store constants outside SIM2. The
+ * graph starts at FILE_GRAPH and names the constants by offset in SGSI.
+ * Option 14 identifies the weight order (see i6c_file_weights). Unsigned
+ * activations can have a nonzero zero point. The bias already accounts
+ * for it, so padding uses that value and elementwise operators subtract it.
+ *
  * Ifado's files, found in a stock SSC375 camera's object detector, differ:
  *
  * - The constants are outside the graph; a buffer gives their offset in the
@@ -137,6 +143,7 @@ typedef struct Fb {
     const uint8_t *d;
     size_t len;
     bool bad;
+    size_t constants;           /* external infinity6c data, else 0 */
     bool option;                /* bad for want of a custom option */
 } Fb;
 
@@ -613,7 +620,7 @@ static bool weights_in_range(Fb *f, const Tensor *t, const int8_t *w, int n,
 }
 
 static void parts_copy(int8_t *to, const int8_t *w, const Part *p, int count,
-                       int n, int k, int ci, int g, int c, int step)
+                       int n, int k, int ci, int g, int c, int step, bool wide)
 {
     int per = DIV_ROUND_UP(ci, c), at;
 
@@ -621,8 +628,97 @@ static void parts_copy(int8_t *to, const int8_t *w, const Part *p, int count,
         int f0 = at / per * g, c0 = at % per * c;
 
         part_copy(to + (size_t)f0 * k * ci, k, ci, MIN(g, n - f0), c0,
-                  MIN(c, ci - c0), w + p[at].at, step, c > 32);
+                  MIN(c, ci - c0), w + p[at].at, step, wide);
     }
+}
+
+/*
+ * Each part in order 43 consists of eight filters by 32 channels at a
+ * time. One pixel of all eight filters comes before the next pixel.
+ * The last row of channels is padded to 16. The caller checked the size.
+ */
+static void part_8x32(int8_t *dst, const int8_t *src, int k, int ci,
+                      int g, int c)
+{
+    int i, j, v, u;
+
+    for (i = 0; i < g; i += 8) {
+        for (j = 0; j < c; j += 32) {
+            int len = MIN(32, c - j);
+
+            for (v = 0; v < k; v++) {
+                for (u = i; u < MIN(i + 8, g); u++) {
+                    memcpy(dst + ((size_t)u * k + v) * ci + j, src, len);
+                    src += QEMU_ALIGN_UP(len, 16);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * Options 12 and 10 give the filters and channels per part, default 16.
+ * S1.1.6 has no per-filter ranges, so accept only explicit packing orders
+ * and require all part sizes and any last-part marks to agree with them.
+ */
+static bool i6c_file_weights(Fb *f, Op *op, const int8_t *w, const Part *parts,
+                             int count, bool marked, size_t options, int n,
+                             int ci)
+{
+    uint32_t tf = fb_int(f, options, 12);
+    uint32_t tc = fb_int(f, options, 10);
+    uint32_t layout = fb_int(f, options, 14);
+    int k = op->kh * op->kw, g, c, at = 0, f0, c0;
+
+    if (f->bad || tf > MAX_FILTERS || tc > MAX_FILTERS) {
+        return false;
+    }
+    g = tf ? tf : 16;
+    c = tc ? tc : 16;
+    if (layout == 8) {
+        /* First RGB convolution: each pixel's 16 filters, RGB0. */
+        int i, j;
+
+        if (count != 1 || ci != 3 || n != 16 || (k != 9 && k != 36) ||
+            parts[0].bytes != part_align((size_t)n * k * 4)) {
+            return false;
+        }
+        for (j = 0; j < k; j++) {
+            for (i = 0; i < n; i++) {
+                memcpy(op->weights + ((size_t)i * k + j) * ci,
+                       w + parts[0].at + ((size_t)j * n + i) * 4, ci);
+            }
+        }
+        return true;
+    }
+    if (layout != 43) {
+        if (!((layout == 44 && k == 9) || (layout == 0 && k == 1)) ||
+            !layout_fits(parts, count, marked, n, k, ci, g, c)) {
+            return false;
+        }
+        /* 44 uses 4x8 blocks, 0 uses 16x16 even for narrow parts. */
+        parts_copy(op->weights, w, parts, count, n, k, ci, g, c, 0, true);
+        return true;
+    }
+    if (k != 1 && k != 9) {
+        return false;
+    }
+    for (f0 = 0; f0 < n; f0 += g) {
+        int nf = MIN(g, n - f0);
+
+        for (c0 = 0; c0 < ci; c0 += c) {
+            int nc = MIN(c, ci - c0);
+
+            if (at >= count ||
+                parts[at].bytes != (size_t)nf * k * QEMU_ALIGN_UP(nc, 16) ||
+                (marked && parts[at].last != (c0 + nc == ci))) {
+                return false;
+            }
+            part_8x32(op->weights + (size_t)f0 * k * ci + c0,
+                      w + parts[at++].at, k, ci, nf, nc);
+        }
+    }
+    return at == count;
 }
 
 /*
@@ -691,13 +787,19 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
                             fb_field(f, options, 10) ?
                             fb_int(f, options, 10) : IFADO_TILE, n, ci);
     }
+    if (f->constants) {
+        return i6c_file_weights(f, op, w, parts, count, marked, options,
+                                n, ci) &&
+               (!ranges || weights_in_range(f, t, op->weights, n, size, false));
+    }
     if (count == 1) {
         int step = single_step(parts[0].bytes, n, k, ci);
 
         if (step < 0) {
             return false;
         }
-        parts_copy(op->weights, w, parts, 1, n, k, ci, n, ci, step);
+        parts_copy(op->weights, w, parts, 1, n, k, ci, n, ci, step,
+                   ci > 32);
         return !ranges ||
                weights_in_range(f, t, op->weights, n, size, false);
     }
@@ -708,7 +810,7 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
             }
             /* each layout fills all the weights */
             parts_copy(op->weights, w, parts, count, n, k, ci, MIN(g, n), c,
-                       0);
+                       0, c > 32);
             if (!ranges) {
                 found++;
             } else if (weights_in_range(f, t, op->weights, n, size, false)) {
@@ -728,6 +830,7 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
     Tensor *o = &net->tensors[op->out];
     int n, ci, i, right, bottom, rows, shifts = 0;
     bool i6e = net->format == SSTAR_SIM_I6E;
+    bool first_rgb;
 
     if (op->n_in != 3) {
         return "a convolution without three inputs";
@@ -744,7 +847,10 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
     ci = w->t.dim[3];
     op->sw = fb_int(f, options, 1);
     op->sh = fb_int(f, options, 2);
-    if (!((op->kh == 1 && op->kw == 1) || (op->kh == 3 && op->kw == 3)) ||
+    first_rgb = f->constants && op->in[0] == net->input &&
+                op->kh == 6 && op->kw == 6 && op->sh == 2 && op->sw == 2;
+    if (!((op->kh == 1 && op->kw == 1) || (op->kh == 3 && op->kw == 3) ||
+          first_rgb) ||
         op->sw < 1 || op->sw > 8 || op->sh < 1 || op->sh > 8 ||
         ci != x->t.dim[3] || n != o->t.dim[3] || n > MAX_FILTERS ||
         x->t.dim[0] != 1 || o->t.dim[0] != 1) {
@@ -1083,19 +1189,21 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
     }
 }
 
-/* A buffer's bytes: in the graph, or for Ifado at an offset in the file */
+/* A buffer's bytes, in the graph or at an offset in the whole file */
 static Vec buffer_bytes(Fb *f, size_t t, SstarSimFormat format)
 {
     size_t at = fb_field(f, t, 1), n = fb_field(f, t, 2);
     Vec v = { 0 };
 
-    if (format != SSTAR_SIM_IFADO) {
+    if (format != SSTAR_SIM_IFADO && !f->constants) {
         return fb_vec(f, t, 0, 1);
     }
     if (at && n && fb_ok(f, at, 8) && fb_ok(f, n, 8)) {
         uint64_t from = ldq_le_p(f->d + at), size = ldq_le_p(f->d + n);
 
-        if (fb_ok(f, from, size)) {
+        if (from < f->constants || from > f->len || size > UINT32_MAX) {
+            f->bad = true;
+        } else if (fb_ok(f, from, size)) {
             v = (Vec) { from, size };
         }
     }
@@ -1135,9 +1243,8 @@ static const char *tensor_load(Fb *f, Tensor *t, size_t at, Vec buffers,
         t->relu = t->low.n == 1 && fb_float(f, t->low.at) >= 0;
         t->scale = t->scales.n ? fb_float(f, t->scales.at) : 0;
     }
-    if (format == SSTAR_SIM_I6E) {
+    if (format == SSTAR_SIM_I6E || f->constants) {
         Vec zero = q ? fb_vec(f, q, 3, 8) : (Vec) { 0 };
-        Vec name = fb_vec(f, at, 3, 1);
         int64_t z = zero.n ? (int64_t)ldq_le_p(f->d + zero.at) : 0;
 
         if (z < 0 || z > (t->type == T_UINT8 ? UINT8_MAX : 0)) {
@@ -1145,6 +1252,10 @@ static const char *tensor_load(Fb *f, Tensor *t, size_t at, Vec buffers,
         }
         t->t.zero = z;
         t->relu = false;
+    }
+    if (format == SSTAR_SIM_I6E) {
+        Vec name = fb_vec(f, at, 3, 1);
+
         t->name = name.n ? g_strndup((const char *)f->d + name.at,
                                      MIN(name.n, MAX_NAME)) : g_strdup("");
         t->t.name = t->name;
@@ -1221,6 +1332,17 @@ SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len,
     bool ifado = format == SSTAR_SIM_IFADO, i6e = format == SSTAR_SIM_I6E;
     int i, j;
 
+    if (format == SSTAR_SIM_I6C && len >= 4 && !memcmp(fb, "SGSI", 4)) {
+        uint32_t from = fb_u32(f, 12), bytes = fb_u32(f, 16);
+
+        if (from < FILE_GRAPH + 8 || !bytes || !fb_ok(f, from, bytes)) {
+            bad = "the constants section";
+            goto fail;
+        }
+        start = FILE_GRAPH;
+        f->constants = from;
+        f->len = from + (size_t)bytes;
+    }
     net->format = format;
     if (len < start + 8 || memcmp(fb + start + 4,
                                         i6e ? "TFL3" : "SIM2", 4)) {
