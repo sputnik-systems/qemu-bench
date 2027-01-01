@@ -26,4 +26,7 @@ bool sstar_i6e_scl_picture(int w, int h, uint8_t *y, uint8_t *uv);
 /* The same from the Iford scaler, which infinity6c has */
 bool sstar_iford_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv);
 
+/* Test replay advances on a completed IPU input DMA, under the BQL. */
+void sstar_iford_scl_replay_input(const uint8_t *in, size_t len);
+
 #endif
